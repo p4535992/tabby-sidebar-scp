@@ -162,3 +162,91 @@ test('can cancel an in-flight transfer', async () => {
   assert.equal(result.ok, false);
   assert.equal(result.cancelled, true);
 });
+
+
+test('session upload sends EOF after the final ACK and completes', async () => {
+  const { uploadSessionEntry } = require('../src/scp-session');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tabby-scp-session-'));
+  const source = path.join(tmp, 'payload.bin');
+  const payload = Buffer.from([1, 0, 2, 255]);
+  const events = new EventEmitter();
+  const received = [];
+  const unexpected = [];
+  let phase = 'header';
+  let remaining = 0;
+  let eofCalls = 0;
+  let timer;
+  const observable = event => ({
+    subscribe(next) {
+      events.on(event, next);
+      return { unsubscribe: () => events.off(event, next) };
+    },
+  });
+  const ack = () => events.emit('data', Buffer.from([0]));
+  const channel = {
+    data$: observable('data'),
+    extendedData$: observable('stderr'),
+    eof$: observable('eof'),
+    closed$: observable('closed'),
+    async requestExec(command) {
+      assert.equal(command, "scp -t '/remote path'");
+      setImmediate(ack);
+    },
+    async write(data) {
+      const chunk = Buffer.from(data);
+      if (phase === 'header') {
+        const record = /^C[0-7]{4} (\d+) payload\.bin\n$/.exec(chunk.toString('utf8'));
+        assert.ok(record, 'expected a valid SCP file header');
+        remaining = Number(record[1]);
+        assert.equal(remaining, payload.length);
+        phase = remaining ? 'payload' : 'trailer';
+        ack();
+      } else if (phase === 'payload') {
+        assert.ok(chunk.length <= remaining, 'payload exceeds declared size');
+        received.push(chunk);
+        remaining -= chunk.length;
+        if (remaining === 0) phase = 'trailer';
+      } else if (phase === 'trailer') {
+        assert.deepEqual(chunk, Buffer.from([0]));
+        phase = 'await-eof';
+        ack();
+      } else {
+        // More input is not EOF: the sink keeps waiting for another record.
+        unexpected.push(chunk);
+      }
+    },
+    async eof() {
+      eofCalls += 1;
+      assert.equal(phase, 'await-eof', 'EOF must follow the file ACK');
+      assert.equal(unexpected.length, 0, 'unexpected bytes after the file trailer');
+      events.emit('eof');
+      events.emit('closed');
+    },
+    async close() {},
+  };
+  const tab = {
+    sshSession: {
+      ssh: {
+        async openSessionChannel() { return channel; },
+        async activateChannel(opened) { return opened; },
+      },
+    },
+  };
+  try {
+    fs.writeFileSync(source, payload);
+    await Promise.race([
+      uploadSessionEntry(tab, source, '/remote path/payload.bin'),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Upload did not complete: expected SSH EOF')), 1500);
+      }),
+    ]);
+    assert.equal(eofCalls, 1);
+    assert.deepEqual(Buffer.concat(received), payload);
+  } finally {
+    clearTimeout(timer);
+    events.emit('closed');
+    assert.equal(path.dirname(path.resolve(tmp)), path.resolve(os.tmpdir()));
+    assert.ok(path.basename(tmp).startsWith('tabby-scp-session-'));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

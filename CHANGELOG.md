@@ -5,6 +5,12 @@ numeric semantic versions **without a `v` prefix**.
 
 ## [Unreleased]
 
+### Fixed
+- Prevent the SCP sidebar DOM observer from triggering an Angular change-detection
+  loop that could freeze Tabby during startup.
+- Send SSH channel EOF after the final upload acknowledgement so the remote SCP
+  process can exit and the interface can show `Upload completed`.
+
 ## [0.1.2] - 2026-11-26
 
 ### Added

@@ -201,6 +201,7 @@ function attachChannel(channel, maxBytes = 0) {
       return Buffer.concat(errors).toString('utf8').trim();
     },
     write: data => channel.write(data),
+    eof: () => channel.eof(),
     close: closeChannel,
     waitForClose: () => (closed ? Promise.resolve() : new Promise(resolve => closeWaiters.push(resolve))),
     dispose: () => {
@@ -436,7 +437,8 @@ async function uploadSessionEntry(tab, localPath, remotePath, options = {}) {
   try {
     await readAck(remote, options);
     await sendEntry(remote, source, name, stats, progress, options);
-    await remote.write(Buffer.from([SCP_ACK]));
+    // The sink waits for another record until its input reaches EOF.
+    await remote.eof();
     await remote.waitForClose();
     progress.finish();
     const stderr = remote.stderrText;

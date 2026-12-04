@@ -1,4 +1,4 @@
-import { ApplicationRef, ComponentRef, EnvironmentInjector, Injectable, OnDestroy, createComponent } from '@angular/core'
+import { ApplicationRef, ComponentRef, EnvironmentInjector, Injectable, NgZone, OnDestroy, createComponent } from '@angular/core'
 import { AppService, ConfigService } from 'tabby-core'
 import { ScpBrowserComponent } from './scp-browser.component'
 
@@ -32,12 +32,17 @@ export class ScpMountService implements OnDestroy {
         private config: ConfigService,
         private application: ApplicationRef,
         private environment: EnvironmentInjector,
+        private zone: NgZone,
     ) {
         this.app.ready$.subscribe(() => {
             this.enabled = this.readEnabled()
             this.sync()
-            this.observer = new MutationObserver(() => this.schedule())
-            this.observer.observe(document.body, { childList: true, subtree: true })
+            // Observing Angular-rendered DOM inside its zone can feed mutations
+            // back into change detection and starve the renderer's event loop.
+            this.zone.runOutsideAngular(() => {
+                this.observer = new MutationObserver(() => this.schedule())
+                this.observer.observe(document.body, { childList: true, subtree: true })
+            })
         })
         // The Settings checkbox saves the config; react without a restart.
         this.config.changed$.subscribe(() => this.applyConfig())

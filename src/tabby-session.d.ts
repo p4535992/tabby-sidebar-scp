@@ -8,6 +8,7 @@ export interface RemoteChannelLike {
   closed$: { subscribe(next: () => void): { unsubscribe(): void } };
   requestExec(command: string): Promise<void>;
   write(data: Uint8Array): Promise<void>;
+  eof(): Promise<void>;
   close(): Promise<void>;
 }
 
