@@ -18,7 +18,7 @@ const { finished } = require('node:stream/promises');
 const posix = path.posix;
 const { ScpValidationError, quoteRemotePath } = require('./scp-core');
 const {
-  listCommandText, mkdirCommandText, moveCommandText, parseRemoteEntries,
+  listCommandText, mkdirCommandText, moveCommandText, parseRemoteEntries, localChildPath,
 } = require('./scp-browser');
 
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
@@ -87,6 +87,7 @@ class ByteQueue {
   }
 
   async ensure(count) {
+    if (this.failure) throw this.failure;
     while (this.size < count) {
       if (this.failure) throw this.failure;
       if (this.ended) throw new ScpSessionError('The SSH channel closed before the operation completed');
@@ -114,9 +115,20 @@ class ByteQueue {
     return (await this.read(1))[0];
   }
 
+  /** EOF is only valid between complete top-level SCP records. */
+  async readByteOrEOF() {
+    while (this.size === 0) {
+      if (this.failure) throw this.failure;
+      if (this.ended) return null;
+      await this.wait();
+    }
+    return this.readByte();
+  }
+
   /** Read one `\n`-terminated protocol line without its terminator. */
   async readLine() {
     for (;;) {
+      if (this.failure) throw this.failure;
       const index = this.indexOfNewline();
       if (index >= 0) {
         const line = await this.read(index);
@@ -163,17 +175,40 @@ class ByteQueue {
   }
 }
 
+/** Interrupt pending channel operations without closing the shared SSH connection. */
+function abortable(operation, signal, onLateResult = () => {}) {
+  if (!signal) return Promise.resolve(operation);
+  return new Promise((resolve, reject) => {
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      signal.removeEventListener('abort', onAbort);
+      reject(new ScpSessionError('Transfer cancelled'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    Promise.resolve(operation).then(value => {
+      signal.removeEventListener('abort', onAbort);
+      if (aborted) onLateResult(value);
+      else resolve(value);
+    }, error => {
+      signal.removeEventListener('abort', onAbort);
+      if (!aborted) reject(error);
+    });
+  });
+}
+
 /** Wrap a russh channel into a queue pair plus the write/close primitives. */
-function attachChannel(channel, maxBytes = 0) {
+function attachChannel(channel, maxBytes = 0, signal) {
   const errors = [];
   const subscriptions = [];
   const closeWaiters = [];
   let errorBytes = 0;
   let closed = false;
-  const closeChannel = async () => {
-    try {
-      await channel.close();
-    } catch { /* Already closed by the remote side. */ }
+  let closePromise;
+  const closeChannel = () => {
+    closePromise ??= Promise.resolve().then(() => channel.close()).catch(() => {});
+    return closePromise;
   };
   const stdout = new ByteQueue(maxBytes, () => { void closeChannel(); });
 
@@ -194,18 +229,32 @@ function attachChannel(channel, maxBytes = 0) {
   }));
   subscriptions.push(channel.eof$.subscribe(() => stdout.end()));
   subscriptions.push(channel.closed$.subscribe(onClosed));
+  const onAbort = () => {
+    stdout.fail(new ScpSessionError('Transfer cancelled'));
+    void closeChannel();
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) onAbort();
 
   return {
     stdout,
     get stderrText() {
       return Buffer.concat(errors).toString('utf8').trim();
     },
-    write: data => channel.write(data),
-    eof: () => channel.eof(),
+    write: data => {
+      checkCancelled({ signal });
+      return abortable(channel.write(data), signal);
+    },
+    eof: () => {
+      checkCancelled({ signal });
+      return abortable(channel.eof(), signal);
+    },
     close: closeChannel,
-    waitForClose: () => (closed ? Promise.resolve() : new Promise(resolve => closeWaiters.push(resolve))),
+    waitForClose: () => abortable(closed ? Promise.resolve() : new Promise(resolve => closeWaiters.push(resolve)), signal),
     dispose: () => {
+      signal?.removeEventListener('abort', onAbort);
       for (const subscription of subscriptions) subscription.unsubscribe();
+      closeWaiters.length = 0;
     },
   };
 }
@@ -220,11 +269,20 @@ function requireClient(tab) {
 }
 
 /** Open an exec channel on the existing connection, like Tabby does for shells. */
-async function openExecChannel(tab, command) {
+async function openExecChannel(tab, command, signal) {
+  checkCancelled({ signal });
   const client = requireClient(tab);
-  const channel = await client.activateChannel(await client.openSessionChannel());
-  await channel.requestExec(command);
-  return channel;
+  const closeLateChannel = channel => { void Promise.resolve().then(() => channel.close()).catch(() => {}); };
+  const opening = client.openSessionChannel().then(handle => client.activateChannel(handle));
+  const channel = await abortable(opening, signal, closeLateChannel);
+  try {
+    checkCancelled({ signal });
+    await abortable(channel.requestExec(command), signal);
+    return channel;
+  } catch (error) {
+    closeLateChannel(channel);
+    throw error;
+  }
 }
 
 /**
@@ -261,7 +319,7 @@ async function moveSessionEntry(tab, source, destination) {
 }
 
 function checkCancelled(options) {
-  if (options.isCancelled && options.isCancelled()) throw new ScpSessionError('Transfer cancelled');
+  if (options.signal?.aborted || (options.isCancelled && options.isCancelled())) throw new ScpSessionError('Transfer cancelled');
 }
 
 function createProgress(options, totalBytes) {
@@ -360,19 +418,36 @@ async function sendEntry(remote, localPath, name, stats, progress, options) {
   await readAck(remote, options);
 }
 
+/** Do not follow a pre-existing link out of the selected download tree. */
+async function rejectDownloadSymlink(destination) {
+  try {
+    if ((await fs.promises.lstat(destination)).isSymbolicLink()) {
+      throw new ScpValidationError('Download destination must not be a symbolic link');
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
+
 /** Write one received file to disk, honouring backpressure and cancellation. */
 async function receiveFile(remote, destination, record, progress, options) {
+  await rejectDownloadSymlink(destination);
   const stream = fs.createWriteStream(destination, { mode: record.mode & 0o777 });
+  // Observe errors immediately, including while waiting for remote payload.
+  stream.on('error', error => remote.stdout.fail(error));
+  const completed = finished(stream);
+  void completed.catch(() => {});
   try {
     await remote.stdout.readInto(record.size, async chunk => {
       checkCancelled(options);
-      if (!stream.write(chunk)) await once(stream, 'drain');
+      if (!stream.write(chunk)) await abortable(once(stream, 'drain'), options.signal);
       progress.advance(chunk.length);
     });
     stream.end();
-    await finished(stream);
+    await completed;
   } catch (error) {
     stream.destroy();
+    await completed.catch(() => {});
     throw error;
   }
   const trailer = await remote.stdout.readByte();
@@ -382,10 +457,17 @@ async function receiveFile(remote, destination, record, progress, options) {
 
 /** Receive one file or directory tree from `scp -f`. */
 async function receiveEntry(remote, targetPath, options) {
+  let received = false;
+  let timestampPending = false;
   for (;;) {
     checkCancelled(options);
-    const code = await remote.stdout.readByte();
-    if (code === SCP_ACK) return; // end of transfer
+    const code = await remote.stdout.readByteOrEOF();
+    if (code === null) {
+      if (options.useRecordName || !received || timestampPending) {
+        throw new ScpSessionError('The SSH channel closed before the operation completed');
+      }
+      return;
+    }
     if (code === SCP_WARNING || code === SCP_FATAL) {
       const message = await remote.stdout.readLine();
       if (code === SCP_FATAL) throw new ScpSessionError(message || 'The remote SCP process reported an error');
@@ -395,29 +477,37 @@ async function receiveEntry(remote, targetPath, options) {
     const type = String.fromCharCode(code);
     const line = await remote.stdout.readLine();
     if (type === 'T') {
+      timestampPending = true;
       await remote.write(Buffer.from([SCP_ACK]));
       continue;
     }
     if (type === 'E') {
+      if (!options.useRecordName || timestampPending) throw new ScpSessionError('Unexpected SCP directory terminator');
       await remote.write(Buffer.from([SCP_ACK]));
       return;
     }
+    if (!options.useRecordName && received) throw new ScpSessionError('Unexpected additional SCP entry');
     if (type === 'C') {
       const record = parseRecord(line);
       // The top level keeps the destination chosen by the operator, so the
       // server-side record name is never trusted for the final path.
-      const destination = options.useRecordName ? path.join(targetPath, recordName(record.name)) : targetPath;
+      const destination = options.useRecordName ? localChildPath(targetPath, recordName(record.name)) : targetPath;
       await remote.write(Buffer.from([SCP_ACK]));
       await receiveFile(remote, destination, record, options.progress, options);
+      received = true;
+      timestampPending = false;
       continue;
     }
     if (type === 'D') {
       if (!options.recursive) throw new ScpSessionError('The remote entry is a directory; enable recursive mode');
       const record = parseRecord(line);
-      const directory = options.useRecordName ? path.join(targetPath, recordName(record.name)) : targetPath;
-      await remote.write(Buffer.from([SCP_ACK]));
+      const directory = options.useRecordName ? localChildPath(targetPath, recordName(record.name)) : targetPath;
+      await rejectDownloadSymlink(directory);
       await fs.promises.mkdir(directory, { recursive: true });
+      await remote.write(Buffer.from([SCP_ACK]));
       await receiveEntry(remote, directory, { ...options, useRecordName: true });
+      received = true;
+      timestampPending = false;
       continue;
     }
     throw new ScpSessionError(`Unexpected SCP record "${type}"`);
@@ -426,13 +516,19 @@ async function receiveEntry(remote, targetPath, options) {
 
 /** Upload a file or directory through `scp -t` on the bound session. */
 async function uploadSessionEntry(tab, localPath, remotePath, options = {}) {
+  checkCancelled(options);
   const source = path.resolve(localPath);
   const destination = String(remotePath || '');
   if (!destination.startsWith('/')) throw new ScpValidationError('Remote path must be absolute (start with /)');
   const parent = posix.dirname(destination);
   const name = recordName(posix.basename(destination));
   const stats = await fs.promises.stat(source);
-  const remote = attachChannel(await openExecChannel(tab, `scp -t ${quoteRemotePath(parent)}`));
+  if (stats.isDirectory() && options.recursive !== true) {
+    throw new ScpValidationError('Enable recursive mode to upload a directory');
+  }
+  checkCancelled(options);
+  const command = `scp -t ${stats.isDirectory() ? '-r ' : ''}${quoteRemotePath(parent)}`;
+  const remote = attachChannel(await openExecChannel(tab, command, options.signal), 0, options.signal);
   const progress = createProgress(options, stats.isFile() ? stats.size : 0);
   try {
     await readAck(remote, options);
@@ -445,18 +541,20 @@ async function uploadSessionEntry(tab, localPath, remotePath, options = {}) {
     if (stderr) throw new ScpSessionError(stderr);
   } finally {
     remote.dispose();
-    await remote.close();
+    if (options.signal?.aborted) void remote.close();
+    else await abortable(remote.close(), options.signal);
   }
 }
 
 /** Download a file or directory through `scp -f` on the bound session. */
 async function downloadSessionEntry(tab, remotePath, localPath, options = {}) {
+  checkCancelled(options);
   const source = String(remotePath || '');
   if (!source.startsWith('/')) throw new ScpValidationError('Remote path must be absolute (start with /)');
   const target = path.resolve(localPath);
   const recursive = options.recursive === true;
   const command = `scp -f ${recursive ? '-r ' : ''}${quoteRemotePath(source)}`;
-  const remote = attachChannel(await openExecChannel(tab, command));
+  const remote = attachChannel(await openExecChannel(tab, command, options.signal), 0, options.signal);
   const progress = createProgress(options, 0);
   try {
     await remote.write(Buffer.from([SCP_ACK]));
@@ -467,7 +565,8 @@ async function downloadSessionEntry(tab, remotePath, localPath, options = {}) {
     if (stderr) throw new ScpSessionError(stderr);
   } finally {
     remote.dispose();
-    await remote.close();
+    if (options.signal?.aborted) void remote.close();
+    else await abortable(remote.close(), options.signal);
   }
 }
 

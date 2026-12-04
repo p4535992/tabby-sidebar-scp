@@ -20,6 +20,25 @@ function joinRemoteDirectory(directory, name) {
   return posix.join(directory, name);
 }
 
+/** Resolve an untrusted entry name inside an explicitly selected local folder. */
+function localChildPath(directory, name) {
+  if (typeof name !== 'string' || !name || name === '.' || name === '..'
+      || /[\/\\\x00-\x1f\x7f]/.test(name)) {
+    throw new ScpValidationError('Invalid local entry name');
+  }
+  if (process.platform === 'win32' && (/[<>:"|?*]/.test(name) || /[. ]$/.test(name)
+      || /^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])(?:\.|$)/i.test(name))) {
+    throw new ScpValidationError('Invalid Windows entry name');
+  }
+  const parent = path.resolve(directory);
+  const destination = path.resolve(parent, name);
+  const relative = path.relative(parent, destination);
+  if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+    throw new ScpValidationError('Download destination must stay inside the selected directory');
+  }
+  return destination;
+}
+
 function parentRemoteDirectory(directory) {
   quoteRemotePath(directory);
   return posix.dirname(directory);
@@ -204,5 +223,5 @@ module.exports = {
   listCommandText, moveCommandText, mkdirCommandText,
   listLocalDirectory, listRemoteDirectory, moveLocalEntry, moveRemoteEntry,
   createLocalDirectory, createRemoteDirectory,
-  parseRemoteEntries, joinRemoteDirectory, parentRemoteDirectory,
+  parseRemoteEntries, joinRemoteDirectory, parentRemoteDirectory, localChildPath,
 };

@@ -5,7 +5,7 @@ import * as path from 'node:path'
 import { AppService, BaseTabComponent, SplitTabComponent } from 'tabby-core'
 import { ScpTask, ScpTransferOptions, startScpTransfer } from './scp-core'
 import {
-    ScpFileEntry, joinRemoteDirectory, parentRemoteDirectory,
+    ScpFileEntry, joinRemoteDirectory, parentRemoteDirectory, localChildPath,
     listLocalDirectory, listRemoteDirectory, moveLocalEntry, moveRemoteEntry,
     createRemoteDirectory, createLocalDirectory,
 } from './scp-browser'
@@ -404,6 +404,7 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
     private watchedTab: BaseTabComponent | null = null
     private sessionSyncTimer: ReturnType<typeof setTimeout> | null = null
     private cancelRequested = false
+    private transferAbort: AbortController | null = null
     private task: ScpTask | null = null
     private localRequest = 0
     private remoteRequest = 0
@@ -421,6 +422,7 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
         this.localRequest++
         this.remoteRequest++
         this.cancelRequested = true
+        this.transferAbort?.abort()
         if (this.sessionSyncTimer) clearTimeout(this.sessionSyncTimer)
         for (const subscription of this.sessionSubscriptions) subscription.unsubscribe()
         this.sessionSubscriptions = []
@@ -887,9 +889,16 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
         if (this.busy) return
         const upload = direction === 'upload'
         const source = entry.path
-        const destination = upload
-            ? joinRemoteDirectory(destinationDirectory, entry.name)
-            : path.join(destinationDirectory, entry.name)
+        let destination: string
+        try {
+            destination = upload
+                ? joinRemoteDirectory(destinationDirectory, entry.name)
+                : localChildPath(destinationDirectory, entry.name)
+        } catch (error: unknown) {
+            this.error = this.message(error)
+            this.status = 'Unable to start SCP'
+            return
+        }
         if (!window.confirm(`Copy ${source} to ${destination}?\nExisting files may be overwritten. The original is retained.`)) return
         if (this.boundTab) {
             void this.copyEntryOverSession(upload, entry, source, destination)
@@ -934,10 +943,13 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
         this.output = ''
         this.cancelRequested = false
         this.status = upload ? 'Uploading…' : 'Downloading…'
+        const controller = new AbortController()
+        this.transferAbort = controller
         try {
             const tab = this.requireSessionTab()
             const options = {
                 recursive: entry.isDirectory,
+                signal: controller.signal,
                 isCancelled: () => this.cancelRequested || this.destroyed,
                 onProgress: (transferred: number, total?: number) => this.zone.run(() => {
                     if (this.destroyed) return
@@ -960,6 +972,7 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
                 if (!this.cancelRequested) this.error = this.message(e)
             })
         } finally {
+            if (this.transferAbort === controller) this.transferAbort = null
             this.zone.run(() => {
                 if (this.destroyed) return
                 this.busy = false
@@ -981,7 +994,7 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
         }
         try {
             const destination = side === 'local'
-                ? path.join(path.dirname(entry.path), newName)
+                ? localChildPath(path.dirname(entry.path), newName)
                 : joinRemoteDirectory(parentRemoteDirectory(entry.path), newName)
             await this.moveEntry(side, entry.path, destination)
         } catch (e: unknown) { this.error = this.message(e) }
@@ -1027,7 +1040,7 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
                 const direction = item.side === 'local' ? 'upload' : 'download'
                 this.copyEntry(direction, item, baseDir)
             } else if (target) {
-                const destination = side === 'local' ? path.join(baseDir, item.name) : joinRemoteDirectory(baseDir, item.name)
+                const destination = side === 'local' ? localChildPath(baseDir, item.name) : joinRemoteDirectory(baseDir, item.name)
                 void this.moveEntry(side, item.path, destination)
             }
         } catch (e: unknown) { this.error = this.message(e) }
@@ -1036,6 +1049,7 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
     openAdvanced(): void { this.modal.open(ScpTransferDialogComponent, { size: 'lg' }) }
     cancel(): void {
         this.cancelRequested = true
+        this.transferAbort?.abort()
         this.task?.cancel()
     }
     private message(error: unknown): string { return error instanceof Error ? error.message : String(error) }

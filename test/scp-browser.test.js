@@ -113,3 +113,24 @@ test('new local directory refuses overwrites', async () => {
     fs.rmSync(parent, { recursive: true, force: true });
   }
 });
+
+test('local child paths stay within the selected directory', () => {
+  const { localChildPath } = require('../src/scp-browser');
+  assert.equal(typeof localChildPath, 'function');
+  const directory = path.resolve('chosen-directory');
+  assert.equal(localChildPath(directory, 'a file.txt'), path.join(directory, 'a file.txt'));
+  for (const name of ['', '.', '..', '../outside', '..\\outside', 'a/b', 'a\\b', 'bad\nname', 'bad\0name']) {
+    assert.throws(() => localChildPath(directory, name), /invalid|name|path|outside|separator/i, name);
+  }
+});
+
+test('local child paths reject Windows device names and alternate path spellings', {
+  skip: process.platform !== 'win32',
+}, () => {
+  const { localChildPath } = require('../src/scp-browser');
+  assert.equal(typeof localChildPath, 'function');
+  const directory = path.resolve('chosen-directory');
+  for (const name of ['CON', 'nul.txt', 'AUX', 'COM1.log', 'LPT9', 'file:stream', 'name.', 'name ']) {
+    assert.throws(() => localChildPath(directory, name), /invalid|name|path|reserved|Windows/i, name);
+  }
+});

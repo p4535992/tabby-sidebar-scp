@@ -250,3 +250,302 @@ test('session upload sends EOF after the final ACK and completes', async () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+const { uploadSessionEntry, downloadSessionEntry } = require('../src/scp-session');
+
+function sessionPeer(handlers = {}) {
+  const events = new EventEmitter();
+  const observable = event => ({
+    subscribe(next) {
+      events.on(event, next);
+      return { unsubscribe: () => events.off(event, next) };
+    },
+  });
+  const peer = {
+    commands: [], writes: [], closeCalls: 0,
+    send(data) { events.emit('data', Buffer.from(data)); },
+    finish() { events.emit('eof'); events.emit('closed'); },
+  };
+  const channel = {
+    data$: observable('data'), extendedData$: observable('stderr'),
+    eof$: observable('eof'), closed$: observable('closed'),
+    async requestExec(command) {
+      peer.commands.push(command);
+      if (handlers.exec) await handlers.exec(peer);
+    },
+    async write(data) {
+      peer.writes.push(Buffer.from(data));
+      if (handlers.write) await handlers.write(peer, Buffer.from(data));
+    },
+    async eof() {
+      if (handlers.eof) await handlers.eof(peer);
+      else peer.finish();
+    },
+    async close() {
+      // Deliberately do not emit closed: cancellation cannot rely on the peer.
+      peer.closeCalls += 1;
+    },
+  };
+  peer.tab = { sshSession: { ssh: {
+    async openSessionChannel() { return channel; },
+    async activateChannel(opened) { return opened; },
+  } } };
+  return peer;
+}
+
+function sessionDirectory(t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tabby-scp-regression-'));
+  t.after(() => {
+    assert.equal(path.dirname(path.resolve(directory)), path.resolve(os.tmpdir()));
+    assert.ok(path.basename(directory).startsWith('tabby-scp-regression-'));
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  return directory;
+}
+
+async function boundedSession(operation, peer) {
+  let timer;
+  try {
+    await Promise.race([
+      operation,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Session operation timed out')), 1500);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    peer.finish();
+    // Settle the original operation before removing its temporary files.
+    await operation.catch(() => {});
+  }
+}
+
+function downloadPeer(frames) {
+  let index = 0;
+  return sessionPeer({
+    write(peer, data) {
+      assert.deepEqual(data, Buffer.from([0]));
+      assert.ok(index < frames.length, 'unexpected extra acknowledgement');
+      const frame = frames[index++];
+      if (frame === null) peer.finish();
+      else {
+        peer.send(typeof frame === 'string' ? frame : frame.data);
+        if (typeof frame !== 'string' && frame.end) peer.finish();
+      }
+    },
+  });
+}
+
+test('session download completes on EOF after the final file acknowledgement', async t => {
+  const directory = sessionDirectory(t);
+  const target = path.join(directory, 'download.txt');
+  const peer = downloadPeer(['C0644 7 source.txt\n', 'payload\0', null]);
+  await boundedSession(downloadSessionEntry(peer.tab, '/source.txt', target), peer);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'payload');
+});
+
+test('session recursive download completes after the directory end and EOF', async t => {
+  const directory = sessionDirectory(t);
+  const target = path.join(directory, 'download');
+  const peer = downloadPeer([
+    'D0755 0 source\n', 'C0644 7 nested.txt\n', 'payload\0', 'E\n', null,
+  ]);
+  await boundedSession(
+    downloadSessionEntry(peer.tab, '/source', target, { recursive: true }), peer,
+  );
+  assert.equal(fs.readFileSync(path.join(target, 'nested.txt'), 'utf8'), 'payload');
+});
+
+for (const [description, frames, options] of [
+  ['before any entry', [null], {}],
+  ['inside a header', [{ data: 'C0644 7 source', end: true }], {}],
+  ['inside a payload', ['C0644 7 source.txt\n', { data: 'pay', end: true }], {}],
+  ['before the file trailer', ['C0644 7 source.txt\n', { data: 'payload', end: true }], {}],
+  ['inside a directory without its end record', ['D0755 0 source\n', null], { recursive: true }],
+]) {
+  test('session download rejects EOF ' + description, async t => {
+    const directory = sessionDirectory(t);
+    const peer = downloadPeer(frames);
+    await assert.rejects(
+      boundedSession(downloadSessionEntry(peer.tab, '/source', path.join(directory, 'target'), options), peer),
+      /closed|EOF|incomplete|end|entry/i,
+    );
+  });
+}
+
+test('session download refuses a second top-level file without overwriting the first', async t => {
+  const directory = sessionDirectory(t);
+  const target = path.join(directory, 'download.txt');
+  const peer = downloadPeer([
+    'C0644 5 first.txt\n', 'first\0', 'C0644 6 second.txt\n', 'second\0', null,
+  ]);
+  await assert.rejects(
+    boundedSession(downloadSessionEntry(peer.tab, '/first.txt', target), peer),
+    /unexpected|extra|multiple|entry|file/i,
+  );
+  assert.equal(fs.readFileSync(target, 'utf8'), 'first');
+});
+
+test('session recursive download refuses backslash traversal records', async t => {
+  const directory = sessionDirectory(t);
+  const target = path.join(directory, 'download');
+  const peer = downloadPeer([
+    'D0755 0 source\n', 'C0644 7 ..\\outside.txt\n', 'payload\0', 'E\n', null,
+  ]);
+  await assert.rejects(
+    boundedSession(downloadSessionEntry(peer.tab, '/source', target, { recursive: true }), peer),
+    /invalid|name|path|outside|separator/i,
+  );
+  assert.equal(fs.existsSync(path.join(directory, 'outside.txt')), false);
+  assert.equal(fs.existsSync(path.join(target, '..\\outside.txt')), false);
+});
+
+test('session recursive download refuses existing directory symlinks', async t => {
+  const directory = sessionDirectory(t);
+  const target = path.join(directory, 'download');
+  const outside = path.join(directory, 'outside');
+  fs.mkdirSync(target);
+  fs.mkdirSync(outside);
+  try {
+    fs.symlinkSync(outside, path.join(target, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (error) {
+    if (['EPERM', 'EACCES', 'ENOSYS'].includes(error.code)) {
+      t.skip('Directory symlinks are unavailable: ' + error.code);
+      return;
+    }
+    throw error;
+  }
+  const peer = downloadPeer([
+    'D0755 0 source\n', 'D0755 0 linked\n', 'C0644 7 outside.txt\n',
+    'payload\0', 'E\n', 'E\n', null,
+  ]);
+  await assert.rejects(
+    boundedSession(downloadSessionEntry(peer.tab, '/source', target, { recursive: true }), peer),
+    /symbolic|symlink|link|outside/i,
+  );
+  assert.equal(fs.existsSync(path.join(outside, 'outside.txt')), false);
+});
+
+test('session directory upload enables recursive mode on the SCP sink', async t => {
+  const directory = sessionDirectory(t);
+  const source = path.join(directory, 'source');
+  fs.mkdirSync(source);
+  const peer = sessionPeer({
+    exec(remote) { setImmediate(() => remote.send([0])); },
+    write(remote) { remote.send([0]); },
+  });
+  await boundedSession(uploadSessionEntry(peer.tab, source, '/target/source', { recursive: true }), peer);
+  assert.match(peer.commands[0], /^scp -t -r /);
+  assert.match(peer.writes[0].toString(), /^D[0-7]{4} 0 source\n$/);
+  assert.equal(peer.writes.at(-1).toString(), 'E\n');
+});
+
+test('session directory upload requires explicit recursive mode', async t => {
+  const directory = sessionDirectory(t);
+  const source = path.join(directory, 'source');
+  fs.mkdirSync(source);
+  const peer = sessionPeer({
+    exec(remote) { setImmediate(() => remote.send([0])); },
+    write(remote) { remote.send([0]); },
+  });
+  await assert.rejects(
+    boundedSession(uploadSessionEntry(peer.tab, source, '/target/source'), peer),
+    /recursive/i,
+  );
+});
+
+test('session cancellation interrupts an upload waiting for its initial acknowledgement', async t => {
+  const directory = sessionDirectory(t);
+  const source = path.join(directory, 'source.txt');
+  fs.writeFileSync(source, '');
+  const controller = new AbortController();
+  const peer = sessionPeer({
+    exec() { setImmediate(() => controller.abort()); },
+  });
+  await assert.rejects(
+    boundedSession(uploadSessionEntry(peer.tab, source, '/target/source.txt', { signal: controller.signal }), peer),
+    /cancel|abort/i,
+  );
+  assert.ok(peer.closeCalls > 0, 'cancellation must close the channel');
+});
+
+test('session cancellation interrupts waiting for the peer to close after upload', async t => {
+  const directory = sessionDirectory(t);
+  const source = path.join(directory, 'source.txt');
+  fs.writeFileSync(source, '');
+  const controller = new AbortController();
+  const peer = sessionPeer({
+    exec(remote) { setImmediate(() => remote.send([0])); },
+    write(remote) { remote.send([0]); },
+    eof() { setImmediate(() => controller.abort()); },
+  });
+  await assert.rejects(
+    boundedSession(uploadSessionEntry(peer.tab, source, '/target/source.txt', { signal: controller.signal }), peer),
+    /cancel|abort/i,
+  );
+  assert.ok(peer.closeCalls > 0, 'cancellation must close the channel without a peer response');
+});
+
+test('session cancellation interrupts a download waiting for payload bytes', async t => {
+  const directory = sessionDirectory(t);
+  const controller = new AbortController();
+  const peer = sessionPeer({
+    write(remote) {
+      if (remote.writes.length === 1) remote.send('C0644 7 source.txt\n');
+      else setImmediate(() => controller.abort());
+    },
+  });
+  await assert.rejects(
+    boundedSession(downloadSessionEntry(peer.tab, '/source.txt', path.join(directory, 'target.txt'), {
+      signal: controller.signal,
+    }), peer),
+    /cancel|abort/i,
+  );
+  assert.ok(peer.closeCalls > 0, 'cancellation must close the channel');
+});
+
+test('session cancellation closes a channel that finishes opening after abort', async () => {
+  const { openExecChannel } = require('../src/scp-session');
+  const peer = sessionPeer();
+  const client = peer.tab.sshSession.ssh;
+  const channel = await client.openSessionChannel();
+  let finishOpening;
+  client.openSessionChannel = () => new Promise(resolve => { finishOpening = resolve; });
+  const controller = new AbortController();
+  const operation = openExecChannel(peer.tab, 'scp -f /source', controller.signal);
+  controller.abort();
+  const late = new Promise(resolve => setImmediate(() => { finishOpening(channel); resolve(); }));
+  await assert.rejects(boundedSession(operation, peer), /cancel|abort/i);
+  await late;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(peer.commands.length, 0, 'aborted setup must not execute a remote command');
+  assert.equal(peer.closeCalls, 1, 'a late channel must be closed');
+});
+
+test('session cancellation interrupts a pending exec request', async () => {
+  const { openExecChannel } = require('../src/scp-session');
+  const controller = new AbortController();
+  let finishExec;
+  let timer;
+  const peer = sessionPeer({
+    exec() {
+      setImmediate(() => controller.abort());
+      return new Promise(resolve => { finishExec = resolve; });
+    },
+  });
+  const operation = openExecChannel(peer.tab, 'scp -f /source', controller.signal);
+  try {
+    await assert.rejects(Promise.race([
+      operation,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Exec request did not stop')), 1500);
+      }),
+    ]), /cancel|abort/i);
+    assert.equal(peer.closeCalls, 1);
+  } finally {
+    clearTimeout(timer);
+    finishExec?.();
+    await operation.catch(() => {});
+    peer.finish();
+  }
+});

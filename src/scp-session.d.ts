@@ -2,8 +2,11 @@ import { ScpFileEntry } from './scp-browser';
 import { SshTabLike } from './tabby-session';
 
 export interface ScpSessionTransferOptions {
-  /** Required to download a remote directory. */
+  /** Required to transfer a directory in either direction. */
   recursive?: boolean;
+  /** Interrupts channel setup, data waits and transfer completion. */
+  signal?: AbortSignal;
+  /** Cooperative check retained for callers without an AbortSignal. */
   isCancelled?(): boolean;
   onProgress?(transferred: number, total?: number): void;
   onWarning?(message: string): void;

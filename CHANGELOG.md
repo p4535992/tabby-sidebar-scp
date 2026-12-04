@@ -10,6 +10,13 @@ numeric semantic versions **without a `v` prefix**.
   loop that could freeze Tabby during startup.
 - Send SSH channel EOF after the final upload acknowledgement so the remote SCP
   process can exit and the interface can show `Upload completed`.
+- Validate local download names and reject symbolic-link destinations to keep
+  received files inside the selected directory, including on Windows.
+- Accept normal download EOF only after a complete entry; still reject truncated
+  records, incomplete directories and unexpected extra top-level entries.
+- Enable recursive SCP mode for directory uploads.
+- Cancel session transfers while waiting for channel setup, data or completion,
+  without disconnecting the shared SSH session.
 
 ## [0.1.2] - 2026-11-26
 
