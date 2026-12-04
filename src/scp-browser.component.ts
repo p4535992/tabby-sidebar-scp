@@ -19,6 +19,25 @@ import { readFavorites, toggleFavorite } from './scp-favorites'
 
 const DRAG_TYPE = 'application/x-tabby-scp-entry'
 type Side = 'local' | 'remote'
+type TransferState = 'active' | 'completed' | 'cancelled' | 'failed'
+interface ScpTransferRow {
+    id: number
+    name: string
+    direction: 'upload' | 'download'
+    source: string
+    destination: string
+    session: string
+    state: TransferState
+    startedAt: number
+    finishedAt?: number
+    bytes: number
+    listedSize?: number
+    total?: number
+    hasProgress: boolean
+    cancelling: boolean
+    error: string
+}
+const TRANSFER_HISTORY_LIMIT = 50
 
 /** Lightweight two-pane file browser. SCP is used for copies; SSH for remote list/move. */
 @Component({
@@ -233,6 +252,49 @@ type Side = 'local' | 'remote'
           <button type="button" class="scp-command-button" (click)="setViewMode('split')" title="Two-pane transfer view">
             <i class="fas fa-columns" aria-hidden="true"></i> Two panes</button>
         </div>
+        <section class="scp-transfers" *ngIf="transfers.length" aria-label="SCP transfers">
+          <div class="scp-transfers-header">
+            <button type="button" class="scp-transfers-toggle" (click)="transfersCollapsed = !transfersCollapsed"
+              [attr.aria-expanded]="!transfersCollapsed" aria-label="Toggle transfer history">
+              <i class="fas" [class.fa-chevron-right]="transfersCollapsed" [class.fa-chevron-down]="!transfersCollapsed" aria-hidden="true"></i>
+              <span>Transfers</span><span class="scp-transfers-count">{{transfers.length}}</span>
+            </button>
+            <button type="button" class="scp-icon-button" (click)="clearFinishedTransfers()" [disabled]="!hasFinishedTransfers"
+              title="Clear finished transfers" aria-label="Clear finished transfers">
+              <i class="fas fa-broom" aria-hidden="true"></i>
+            </button>
+          </div>
+          <div class="scp-transfers-list" *ngIf="!transfersCollapsed" role="list" aria-label="Transfer history" tabindex="0">
+            <div class="scp-transfer-row" *ngFor="let transfer of transfers; trackBy: trackTransfer"
+              role="listitem" [class.scp-transfer-completed]="transfer.state === 'completed'"
+              [class.scp-transfer-failed]="transfer.state === 'failed'" [class.scp-transfer-cancelled]="transfer.state === 'cancelled'"
+              [title]="transferTitle(transfer)" [attr.aria-label]="transferTitle(transfer)">
+              <i class="fas scp-transfer-icon" aria-hidden="true"
+                [class.fa-arrow-up]="transfer.state === 'active' && transfer.direction === 'upload'"
+                [class.fa-arrow-down]="transfer.state === 'active' && transfer.direction === 'download'"
+                [class.fa-check]="transfer.state === 'completed'" [class.fa-exclamation-triangle]="transfer.state === 'failed'"
+                [class.fa-ban]="transfer.state === 'cancelled'"></i>
+              <span class="scp-transfer-name">{{transfer.name}}</span>
+              <span class="scp-transfer-figure">{{transferFigure(transfer)}}</span>
+              <span class="scp-transfer-time" title="Elapsed time">{{transferDuration(transfer)}}</span>
+              <button *ngIf="transfer.state === 'active'" type="button" class="scp-icon-button" (click)="cancel()"
+                [disabled]="transfer.cancelling" title="Cancel transfer" [attr.aria-label]="'Cancel ' + transfer.name">
+                <i class="fas fa-times" aria-hidden="true"></i>
+              </button>
+              <button *ngIf="transfer.state !== 'active'" type="button" class="scp-icon-button" (click)="removeTransfer(transfer)"
+                title="Remove from history" [attr.aria-label]="'Remove ' + transfer.name + ' from history'">
+                <i class="fas fa-trash-alt" aria-hidden="true"></i>
+              </button>
+              <div class="scp-transfer-progress" [class.scp-transfer-indeterminate]="transfer.state === 'active' && transferPercent(transfer) === null"
+                [attr.role]="transfer.state === 'active' ? 'progressbar' : null"
+                [attr.aria-label]="'Transfer progress for ' + transfer.name"
+                [attr.aria-valuenow]="transferPercent(transfer)" aria-valuemin="0" aria-valuemax="100"
+                [attr.aria-valuetext]="transferFigure(transfer)">
+                <div class="scp-transfer-fill" [style.width.%]="transferPercent(transfer) ?? 0"></div>
+              </div>
+            </div>
+          </div>
+        </section>
         <div class="scp-status" role="status" aria-live="polite">
           <span class="scp-status-indicator" [class.busy]="busy"></span>
           <span>{{status}}</span>
@@ -307,6 +369,36 @@ type Side = 'local' | 'remote'
       .scp-error { color: #ee7171; padding: 2px 5px; overflow-wrap: anywhere; }
       .scp-output { max-height: 100px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 10px; border: 1px solid #8884; padding: 5px; }
       .scp-tip { opacity: .7; font-size: 10px; }
+      .scp-transfers { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 30px; max-height: 35%;
+        border-top: 1px solid var(--theme-secondary, #8884); }
+      .scp-transfers-header { display: flex; align-items: center; flex: none; min-height: 28px; gap: 4px; }
+      .scp-transfers-toggle { display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0;
+        padding: 5px 6px; border: 0; background: transparent; color: inherit; text-align: left;
+        font-size: 10px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; cursor: pointer; }
+      .scp-transfers-count { border-radius: 9px; padding: 0 6px; background: #8883; letter-spacing: normal; }
+      .scp-transfers-list { min-height: 0; overflow: auto; max-height: 210px; }
+      .scp-transfer-row { position: relative; display: flex; align-items: center; gap: 6px; min-height: 30px;
+        padding: 3px 4px 5px; font-size: 11px; }
+      .scp-transfer-row:hover { background: #8881; }
+      .scp-transfer-icon { flex: none; width: 13px; text-align: center; color: var(--theme-primary, #64aaf5); }
+      .scp-transfer-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .scp-transfer-figure, .scp-transfer-time { flex: none; font-size: 10px; font-variant-numeric: tabular-nums; }
+      .scp-transfer-time { opacity: .7; }
+      .scp-transfer-row .scp-icon-button { flex: none; padding: 3px; font-size: 10px; }
+      .scp-transfer-progress { position: absolute; bottom: 1px; left: 23px; right: 4px; height: 2px;
+        overflow: hidden; background: #8882; border-radius: 1px; }
+      .scp-transfer-fill { height: 100%; background: var(--theme-primary, #64aaf5); }
+      .scp-transfer-completed .scp-transfer-icon { color: #53b97b; }
+      .scp-transfer-completed .scp-transfer-fill { background: #53b97b; }
+      .scp-transfer-failed .scp-transfer-icon, .scp-transfer-failed .scp-transfer-figure { color: #ee7171; }
+      .scp-transfer-failed .scp-transfer-fill { background: #ee7171; }
+      .scp-transfer-cancelled .scp-transfer-name { text-decoration: line-through; opacity: .6; }
+      .scp-transfer-cancelled .scp-transfer-icon { color: inherit; opacity: .6; }
+      .scp-transfer-cancelled .scp-transfer-fill { background: #888; }
+      .scp-transfer-indeterminate .scp-transfer-fill { width: 35% !important; animation: scp-transfer-pulse 1.4s ease-in-out infinite alternate; }
+      .scp-transfers button:focus-visible, .scp-transfers-list:focus-visible { outline: 2px solid var(--theme-primary, #64aaf5); outline-offset: -2px; }
+      @keyframes scp-transfer-pulse { from { transform: translateX(0); } to { transform: translateX(185%); } }
+      @media (prefers-reduced-motion: reduce) { .scp-transfer-indeterminate .scp-transfer-fill { animation: none; } }
       .scp-context-menu { position: fixed; z-index: 100000; display: flex; flex-direction: column; min-width: 140px; max-width: 220px; padding: 4px; background: var(--bs-body-bg, #262626); color: inherit; border: 1px solid #8888; box-shadow: 0 6px 18px #0005; border-radius: 5px; }
       .scp-context-menu button { background: transparent; color: inherit; border: none; text-align: left; padding: 7px; font-size: 12px; cursor: pointer; }
       .scp-context-menu button:hover { background: #8080803f; }
@@ -395,6 +487,12 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
     output = ''
     status = 'Open an SSH session to browse its files.'
     busy = false
+    transfers: ScpTransferRow[] = []
+    transfersCollapsed = false
+    private transferSequence = 0
+    private transferClock = Date.now()
+    private transferTimer: ReturnType<typeof setInterval> | null = null
+    private activeTransfer: ScpTransferRow | null = null
     /** SSH tab whose session supplies the remote file operations, when any. */
     boundTab: SshTabLike | null = null
     sessionName = ''
@@ -419,6 +517,7 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
 
     ngOnDestroy(): void {
         this.destroyed = true
+        this.stopTransferTimer()
         this.localRequest++
         this.remoteRequest++
         this.cancelRequested = true
@@ -915,6 +1014,7 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
             remotePath: upload ? destination : source,
             recursive: entry.isDirectory,
         }
+        const transfer = this.beginTransfer(direction, entry, source, destination)
         try {
             this.error = ''; this.output = ''; this.status = 'Transferring…'
             this.task = startScpTransfer(options, chunk => this.zone.run(() => {
@@ -925,7 +1025,9 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
                 if (this.destroyed) return
                 this.busy = false; this.task = null
                 this.status = result.cancelled ? 'Cancelled' : result.ok ? 'Transfer completed' : 'Transfer failed'
-                if (!result.ok) this.error = result.error || 'SCP failed'
+                const state = result.cancelled ? 'cancelled' : result.ok ? 'completed' : 'failed'
+                this.finishTransfer(transfer, state, result.error)
+                if (!result.ok && !result.cancelled) this.error = result.error || 'SCP failed'
                 if (result.ok) {
                     if (upload) void this.refreshRemote()
                     else void this.refreshLocal()
@@ -934,6 +1036,7 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
         } catch (e: unknown) {
             this.error = this.message(e); this.busy = false; this.task = null
             this.status = 'Unable to start SCP'
+            this.finishTransfer(transfer, 'failed', this.error)
         }
     }
     /** Transfer with the SCP protocol on the bound session: no local scp, no extra credentials. */
@@ -943,6 +1046,7 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
         this.output = ''
         this.cancelRequested = false
         this.status = upload ? 'Uploading…' : 'Downloading…'
+        const transfer = this.beginTransfer(upload ? 'upload' : 'download', entry, source, destination)
         const controller = new AbortController()
         this.transferAbort = controller
         try {
@@ -953,6 +1057,9 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
                 isCancelled: () => this.cancelRequested || this.destroyed,
                 onProgress: (transferred: number, total?: number) => this.zone.run(() => {
                     if (this.destroyed) return
+                    transfer.bytes = transferred
+                    transfer.total = total
+                    transfer.hasProgress = true
                     const totalText = total ? ` / ${this.sizeText(total)}` : ''
                     this.status = `${upload ? 'Uploading' : 'Downloading'} ${entry.name} — ${this.sizeText(transferred)}${totalText}`
                 }),
@@ -961,6 +1068,7 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
             else await downloadSessionEntry(tab, source, destination, options)
             this.zone.run(() => {
                 if (this.destroyed) return
+                this.finishTransfer(transfer, 'completed')
                 this.status = upload ? 'Upload completed' : 'Download completed'
                 if (upload) void this.refreshRemote()
                 else void this.refreshLocal()
@@ -970,6 +1078,7 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
                 if (this.destroyed) return
                 this.status = this.cancelRequested ? 'Cancelled' : 'Transfer failed'
                 if (!this.cancelRequested) this.error = this.message(e)
+                this.finishTransfer(transfer, this.cancelRequested ? 'cancelled' : 'failed', this.error)
             })
         } finally {
             if (this.transferAbort === controller) this.transferAbort = null
@@ -1046,8 +1155,80 @@ export class ScpBrowserComponent implements OnInit, OnDestroy {
         } catch (e: unknown) { this.error = this.message(e) }
     }
 
+    private beginTransfer(direction: 'upload' | 'download', entry: ScpFileEntry, source: string, destination: string): ScpTransferRow {
+        const transfer: ScpTransferRow = {
+            id: ++this.transferSequence, name: entry.name, direction, source, destination,
+            session: this.sessionTitle, state: 'active', startedAt: Date.now(), bytes: 0,
+            listedSize: entry.isDirectory ? undefined : entry.size,
+            hasProgress: false, cancelling: false, error: '',
+        }
+        this.transfers = [transfer, ...this.transfers].slice(0, TRANSFER_HISTORY_LIMIT)
+        this.activeTransfer = transfer
+        this.transferClock = transfer.startedAt
+        this.stopTransferTimer()
+        // Only a bounded elapsed-time tick enters Angular; no DOM observer or idle timer.
+        this.zone.runOutsideAngular(() => {
+            this.transferTimer = setInterval(() => this.zone.run(() => { this.transferClock = Date.now() }), 1000)
+        })
+        return transfer
+    }
+
+    private finishTransfer(transfer: ScpTransferRow, state: Exclude<TransferState, 'active'>, error = ''): void {
+        if (transfer.state !== 'active') return
+        transfer.state = state
+        transfer.finishedAt = Date.now()
+        transfer.error = error
+        transfer.cancelling = false
+        if (this.activeTransfer === transfer) {
+            this.activeTransfer = null
+            this.stopTransferTimer()
+        }
+    }
+
+    private stopTransferTimer(): void {
+        if (this.transferTimer !== null) clearInterval(this.transferTimer)
+        this.transferTimer = null
+    }
+
+    get hasFinishedTransfers(): boolean { return this.transfers.some(transfer => transfer.state !== 'active') }
+    clearFinishedTransfers(): void { this.transfers = this.transfers.filter(transfer => transfer.state === 'active') }
+    removeTransfer(transfer: ScpTransferRow): void {
+        if (transfer.state !== 'active') this.transfers = this.transfers.filter(item => item !== transfer)
+    }
+    trackTransfer(_index: number, transfer: ScpTransferRow): number { return transfer.id }
+
+    transferPercent(transfer: ScpTransferRow): number | null {
+        if (transfer.state === 'completed') return 100
+        // The last bytes can still be followed by a failed ACK or channel close.
+        return transfer.total && transfer.total > 0 ? Math.min(99, Math.floor(100 * transfer.bytes / transfer.total)) : null
+    }
+    transferFigure(transfer: ScpTransferRow): string {
+        if (transfer.state === 'failed') return 'Failed'
+        if (transfer.state === 'cancelled') return 'Cancelled'
+        if (transfer.state === 'completed') {
+            const bytes = transfer.hasProgress ? transfer.bytes : transfer.listedSize
+            return bytes === undefined ? 'Completed' : this.sizeText(bytes)
+        }
+        if (transfer.cancelling) return 'Cancelling…'
+        if (transfer.total !== undefined && transfer.bytes >= transfer.total) return 'Finishing…'
+        const percent = this.transferPercent(transfer)
+        if (percent !== null) return percent + '%'
+        if (transfer.hasProgress) return this.sizeText(transfer.bytes)
+        return transfer.direction === 'upload' ? 'Sending…' : 'Receiving…'
+    }
+    transferDuration(transfer: ScpTransferRow): string {
+        const seconds = Math.max(0, Math.floor(((transfer.finishedAt ?? this.transferClock) - transfer.startedAt) / 1000))
+        return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0')
+    }
+    transferTitle(transfer: ScpTransferRow): string {
+        return (transfer.direction === 'upload' ? 'Upload' : 'Download') + ': ' + transfer.name + ' — ' + transfer.state
+            + '\n' + transfer.session + '\n' + transfer.source + ' → ' + transfer.destination
+            + (transfer.error ? '\n' + transfer.error : '')
+    }
+
     openAdvanced(): void { this.modal.open(ScpTransferDialogComponent, { size: 'lg' }) }
     cancel(): void {
+        if (this.activeTransfer) this.activeTransfer.cancelling = true
         this.cancelRequested = true
         this.transferAbort?.abort()
         this.task?.cancel()

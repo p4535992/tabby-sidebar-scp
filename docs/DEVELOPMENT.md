@@ -128,6 +128,9 @@ Angular component and compatibility shim still need actual application QA.
       to move; verify the source is only removed for an explicit move.
 - [ ] Attempt an existing destination and confirm the warning/behavior.
 - [ ] Cancel an active transfer and verify the process terminates.
+- [ ] Verify Transfers shows a green check only after final success, and retains
+      failure/cancellation rows. Clearing history must preserve active transfers.
+- [ ] Check the collapsed history and narrow sidebar, including long filenames.
 - [ ] Test missing `scp`, missing `ssh`, no GNU `find`, unknown host key,
       rejected login, and invalid paths.
 - [ ] Test with a real Tabby release on each supported desktop OS.
@@ -172,3 +175,17 @@ The screenshot of the current toolbar is
 captured in [GitHub Actions run #44311878384](https://github.com/p4535992/tabby-sidebar-scp/actions/runs/44311878384).
 It shows the toolbar/header without a remote SSH host selected; it is not a
 demonstration of a populated remote file listing.
+
+## Transfer-history verification
+
+The existing browser unit tests instantiate the component with controlled
+session/process transports: they cover a failure after the final bytes,
+successful completion, cancellation, safe clearing, history bounds and timer
+cleanup. The real-renderer probe adds synthetic UI fixtures in both sidebar
+modes to check progress semantics, icons, collapse, clear and 260 px width.
+
+For a separate local debug instance, set `TABBY_CDP_PORT` before running
+`node ci/probe-tabby.cjs standalone` or `combined` (default port: `9222`).
+Use a fresh, isolated Tabby configuration: this probe inserts and clears test
+history. The existing screenshot helper uses Linux `scrot`; renderer assertions
+also run on Windows.

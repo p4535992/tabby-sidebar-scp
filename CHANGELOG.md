@@ -5,6 +5,14 @@ numeric semantic versions **without a `v` prefix**.
 
 ## [Unreleased]
 
+### Added
+- A compact Transfers panel for sidebar uploads and downloads, with direction
+  arrows, green completion checks, progress bars, size and elapsed time.
+- Persistent-in-panel outcomes for failed and cancelled transfers, collapsible
+  history, individual removal and safe clearing of finished rows (up to 50).
+- Progress stays indeterminate when the transport provides no total, and success
+  is shown only after the SCP operation completes.
+
 ## [0.1.3] - 2026-12-04
 
 ### Fixed

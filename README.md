@@ -122,11 +122,20 @@ standalone and when Better Sidebar supplies the `Profiles | SFTP | SCP` tabs.
   Local view.
 - **Rename:** move or rename the selected file within its filesystem, after
   confirmation. **Right-click** on an entry for open/copy/rename actions.
+- **Transfers:** the sidebar keeps its latest 50 transfers with direction arrows,
+  progress, elapsed time and green completion checks. Failed or cancelled rows
+  remain visible. Collapse the panel, remove a finished row, or clear finished
+  transfers while keeping the active one.
 - **Advanced transfer:** explicit source/destination paths, recursion,
   compression and timestamp preservation.
 
 Every transfer and move asks for confirmation. A running SCP transfer can be
-cancelled. See [SFTP-inspired UI design](docs/UI_PARITY.md) for the UI behavior
+cancelled. A green check appears only after the SCP operation succeeds. If the
+transport does not report a total (downloads, folders and the local OpenSSH
+fallback), the running bar is indeterminate; session transfers still show the
+bytes transferred. History lasts while the sidebar component is open and is
+separate from the advanced dialog and Better Sidebar's SFTP history.
+See [SFTP-inspired UI design](docs/UI_PARITY.md) for the UI behavior
 and integration boundaries.
 
 **Copy is not move:** copying between local and remote never deletes the

@@ -178,3 +178,152 @@ test('remote move propagates refusal from the real POSIX command', {
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+
+// Exercise the real component lifecycle with fake transports, without starting Angular or SSH.
+function transferBrowserHarness(overrides = {}) {
+  const ts = require('typescript');
+  const vm = require('node:vm');
+  const { createRequire } = require('node:module');
+  const filename = path.resolve(__dirname, '../src/scp-browser.component.ts');
+  const localRequire = createRequire(filename);
+  const compiled = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, experimentalDecorators: true },
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(compiled, {
+    exports, setInterval, clearInterval, clearTimeout, AbortController,
+    window: { confirm: () => true },
+    require: name => {
+      if (name === '@angular/core') return { Component: () => target => target, HostListener: () => () => {} };
+      if (name === '@ng-bootstrap/ng-bootstrap' || name === 'tabby-core' || name === './scp-dialog.component') return {};
+      if (name === './scp-session' || name === './scp-core') return { ...localRequire(name), ...overrides };
+      return localRequire(name);
+    },
+  }, { filename });
+  const component = new exports.ScpBrowserComponent({ run: fn => fn(), runOutsideAngular: fn => fn() }, {}, {});
+  component.refreshLocal = component.refreshRemote = async () => {};
+  component.requireSessionTab = () => ({});
+  component.host = 'test-host';
+  return component;
+}
+
+const transferFixture = { name: 'data.bin', path: '/source/data.bin', isDirectory: false, isSymbolicLink: false, size: 10 };
+
+test('transfer history waits for final success and retains late failures', async () => {
+  let complete;
+  let progress;
+  const component = transferBrowserHarness({
+    uploadSessionEntry: (_tab, _source, _destination, options) => {
+      progress = options.onProgress;
+      return new Promise((resolve, reject) => { complete = { resolve, reject }; });
+    },
+  });
+  try {
+    let pending = component.copyEntryOverSession(true, transferFixture, '/source/data.bin', '/target/data.bin');
+    progress(10, 10);
+    const failed = component.transfers[0];
+    assert.equal(failed.state, 'active');
+    assert.equal(component.transferFigure(failed), 'Finishing…');
+    assert.equal(component.transferPercent(failed), 99);
+    complete.reject(new Error('Disk full during final acknowledgement'));
+    await pending;
+    assert.equal(failed.state, 'failed');
+    assert.match(component.transferTitle(failed), /Disk full/);
+    assert.equal(component.transferTimer, null);
+
+    pending = component.copyEntryOverSession(true, transferFixture, '/source/data.bin', '/target/data.bin');
+    progress(10, 10);
+    complete.resolve();
+    await pending;
+    assert.equal(component.transfers[0].state, 'completed');
+    assert.equal(component.transferPercent(component.transfers[0]), 100);
+    assert.equal(component.transfers.length, 2);
+    assert.equal(component.busy, false);
+    assert.equal(component.transferTimer, null);
+  } finally { component.ngOnDestroy(); }
+});
+
+test('transfer history clears only finished rows and waits for cancellation to settle', async () => {
+  let rejectTransfer;
+  let signal;
+  const component = transferBrowserHarness({
+    downloadSessionEntry: (_tab, _source, _destination, options) => {
+      signal = options.signal;
+      options.onProgress(5);
+      return new Promise((_resolve, reject) => { rejectTransfer = reject; });
+    },
+  });
+  try {
+    const finished = component.beginTransfer('upload', transferFixture, '/source', '/target');
+    component.finishTransfer(finished, 'completed');
+    const pending = component.copyEntryOverSession(false, transferFixture, '/remote/data.bin', '/local/data.bin');
+    const active = component.transfers[0];
+    assert.equal(component.transferPercent(active), null, 'Do not infer a total from stale listing size');
+    component.removeTransfer(active);
+    component.clearFinishedTransfers();
+    assert.equal(component.transfers.length, 1);
+    assert.equal(component.transfers[0], active);
+    assert.equal(signal.aborted, false, 'Clearing history must not cancel an active transfer');
+    component.cancel();
+    assert.equal(signal.aborted, true);
+    assert.equal(active.state, 'active');
+    assert.equal(component.transferFigure(active), 'Cancelling…');
+    rejectTransfer(new Error('Transfer cancelled'));
+    await pending;
+    assert.equal(active.state, 'cancelled');
+    assert.equal(component.error, '');
+    assert.equal(component.transferTimer, null);
+    component.clearFinishedTransfers();
+    assert.equal(component.transfers.length, 0);
+  } finally { component.ngOnDestroy(); }
+});
+
+test('manual SCP history handles success, cancellation and synchronous start failures', async () => {
+  let resolveTransfer;
+  let failStart = false;
+  const component = transferBrowserHarness({
+    startScpTransfer: () => {
+      if (failStart) throw new Error('Invalid SCP configuration');
+      return { completed: new Promise(resolve => { resolveTransfer = resolve; }), cancel: () => true };
+    },
+  });
+  try {
+    component.copyEntry('upload', transferFixture, '/target');
+    assert.equal(component.transferPercent(component.transfers[0]), null);
+    resolveTransfer({ ok: true, cancelled: false });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(component.transfers[0].state, 'completed');
+
+    component.copyEntry('upload', transferFixture, '/target');
+    resolveTransfer({ ok: false, cancelled: true });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(component.transfers[0].state, 'cancelled');
+    assert.equal(component.error, '');
+
+    failStart = true;
+    component.copyEntry('upload', transferFixture, '/target');
+    assert.equal(component.transfers[0].state, 'failed');
+    assert.match(component.transfers[0].error, /Invalid SCP/);
+    assert.equal(component.busy, false);
+    assert.equal(component.transferTimer, null);
+  } finally { component.ngOnDestroy(); }
+});
+
+test('transfer history is bounded, freezes elapsed time and stops its timer on destruction', () => {
+  const component = transferBrowserHarness();
+  try {
+    for (let i = 0; i < 55; i++) {
+      const row = component.beginTransfer('upload', transferFixture, '/source', '/target');
+      component.finishTransfer(row, 'completed');
+    }
+    assert.equal(component.transfers.length, 50);
+    const row = component.transfers[0];
+    row.finishedAt = row.startedAt + 65000;
+    component.transferClock = row.startedAt + 180000;
+    assert.equal(component.transferDuration(row), '1:05');
+    component.beginTransfer('upload', transferFixture, '/source', '/target');
+    assert.notEqual(component.transferTimer, null);
+  } finally { component.ngOnDestroy(); }
+  assert.equal(component.transferTimer, null);
+});

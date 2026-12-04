@@ -89,6 +89,27 @@ It was taken by [the successful combined GitHub Actions GUI job](https://github.
 (Tabby 1.0.238 with Better Sidebar 1.0.11), then cropped to the toolbar.
 No UI elements were generated or altered. The VM has no remote SSH host selected.
 
+## Transfer history
+
+The SCP view has its own compact **Transfers** section, following the visual
+conventions of Better Sidebar's
+[transfer list](https://github.com/TooMuhtsh/tabby-better-sidebar/blob/master/src/components/transfers.component.pug).
+It uses upload/download arrows while running, green checks and a full green
+bar after success, red failure indicators, and muted cancelled filenames.
+Rows show elapsed time and a percentage only when the transport supplies a
+total; otherwise they show transferred bytes or Sending/Receiving with an
+indeterminate bar. The final SCP acknowledgement and operation result decide
+success, not the byte count.
+
+The section is hidden until the first sidebar transfer, can be collapsed, and
+keeps at most 50 rows for the lifetime of the component. Clearing or removing
+finished rows never cancels an active transfer. Each row's tooltip preserves
+its session, source, destination and failure reason. The advanced dialog remains
+independent. History is neither persisted to disk nor shared with SFTP.
+
+The list scrolls within a bounded height, supports keyboard buttons and focus,
+and disables the progress animation when reduced motion is requested.
+
 ## Technical boundaries
 
 This is an **SFTP-inspired interface**, not the original Better Sidebar SFTP
@@ -113,3 +134,10 @@ and Better Sidebar combined modes. The combined CDP assertions checked all seven
 toolbar buttons, the default remote-only view, the permissions column, and
 switching into and out of SCP. This is not a full interactive test of file-dialog
 selection, favorite persistence or drag-and-drop, which remain to be tested manually.
+
+The transfer-history UI was also checked locally on Windows in Tabby 1.0.238,
+both standalone and with Better Sidebar 1.0.11. The renderer probe uses synthetic
+transfer states to check icons, progress, collapse, safe clearing and a 260 px
+sidebar. Component tests exercise completion, late failures and cancellation
+with controlled transport promises; these UI checks do not perform a live
+remote transfer.

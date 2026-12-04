@@ -8,7 +8,7 @@ const { spawnSync } = require('node:child_process');
 
 const mode = process.argv[2] || 'standalone';
 assert(['standalone', 'combined'].includes(mode), 'Expected standalone or combined');
-const url = 'http://127.0.0.1:9222/json/list';
+const url = 'http://127.0.0.1:' + (process.env.TABBY_CDP_PORT || '9222') + '/json/list';
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 let seq = 0;
 
@@ -118,6 +118,82 @@ function captureScreenshot(filename) {
     }
 }
 
+
+async function verifyTransferHistory(target) {
+    // Synthetic UI fixtures only; transport completion/cancellation is covered by unit tests.
+    const result = await evaluate(target, String.raw`(async () => {
+        const host = document.querySelector('tabby-scp-browser');
+        const component = require('@angular/core').getDebugNode(host).componentInstance;
+        if (component.transfers.length) throw new Error('GUI probe needs a fresh transfer history');
+        const wait = () => new Promise(resolve => setTimeout(resolve, 50));
+        const add = (name, state, bytes, total) => {
+            const row = component.beginTransfer('upload',
+                { name, path: '/local/' + name, size: bytes, isDirectory: false },
+                '/local/' + name, '/remote/' + name);
+            row.bytes = bytes; row.total = total; row.hasProgress = true;
+            if (state !== 'active') component.finishTransfer(row, state, state === 'failed' ? 'Permission denied' : '');
+            return row;
+        };
+        let active;
+        const previousStyle = host.getAttribute('style');
+        const result = {};
+        try {
+            component.zone.run(() => {
+                add('completed.txt', 'completed', 100, 100);
+                add('failed.txt', 'failed', 20, 100);
+                add('cancelled.txt', 'cancelled', 10, 100);
+                active = add('a-very-long-filename-that-must-fit-in-the-sidebar.bin', 'active', 35, 100);
+            });
+            await wait();
+            result.rows = host.querySelectorAll('.scp-transfer-row').length;
+            result.icons = ['.scp-transfer-completed .fa-check', '.scp-transfer-failed .fa-exclamation-triangle',
+                '.scp-transfer-cancelled .fa-ban', '.fa-arrow-up'].every(selector => host.querySelector(selector));
+            result.percent = host.querySelector('[role="progressbar"]').getAttribute('aria-valuenow');
+            host.style.setProperty('width', '260px', 'important');
+            host.style.setProperty('flex', '0 0 260px', 'important');
+            await wait();
+            const list = host.querySelector('.scp-transfers-list');
+            result.fitsNarrowSidebar = list.scrollWidth <= list.clientWidth + 1;
+            host.querySelector('.scp-transfers-toggle').click();
+            await wait();
+            result.collapsed = !host.querySelector('.scp-transfers-list')
+                && host.querySelector('.scp-transfers-toggle').getAttribute('aria-expanded') === 'false';
+            host.querySelector('.scp-transfers-toggle').click();
+            await wait();
+            component.zone.run(() => { active.total = undefined; });
+            await wait();
+            const progress = host.querySelector('[role="progressbar"]');
+            result.indeterminate = !progress.hasAttribute('aria-valuenow')
+                && progress.classList.contains('scp-transfer-indeterminate');
+            host.querySelector('[aria-label="Clear finished transfers"]').click();
+            await wait();
+            result.activePreserved = component.transfers.length === 1 && component.transfers[0] === active
+                && active.state === 'active' && !active.cancelling;
+            component.zone.run(() => { component.finishTransfer(active, 'completed'); });
+            await wait();
+            result.completed = !!host.querySelector('.scp-transfer-completed .fa-check')
+                && host.querySelector('.scp-transfer-fill').style.width === '100%';
+            host.querySelector('[aria-label="Clear finished transfers"]').click();
+            await wait();
+            result.emptyHidden = !host.querySelector('.scp-transfers');
+            result.timerStopped = component.transferTimer === null;
+        } finally {
+            component.zone.run(() => {
+                if (active) component.finishTransfer(active, 'cancelled');
+                component.clearFinishedTransfers();
+            });
+            if (previousStyle === null) host.removeAttribute('style');
+            else host.setAttribute('style', previousStyle);
+        }
+        return result;
+    })()`);
+    assert.equal(result.rows, 4);
+    assert.equal(result.percent, '35');
+    for (const key of ['icons', 'fitsNarrowSidebar', 'collapsed', 'indeterminate', 'activePreserved',
+        'completed', 'emptyHidden', 'timerStopped']) assert.equal(result[key], true, key);
+    console.log('PASS: transfer history, states, narrow layout, collapse and safe clearing');
+}
+
 async function main() {
     const { target, state } = await waitForRenderedTabby();
     console.log('Initial Tabby renderer state:', JSON.stringify(state));
@@ -140,6 +216,7 @@ async function main() {
         console.log('After opening SCP tab:', JSON.stringify(activated));
         assert.equal(activated.scpTabActive, true, 'SCP tab did not become active');
         assert.equal(activated.browserVisible, true, 'SCP browser did not become visible');
+        await verifyTransferHistory(target);
         captureScreenshot('artifacts/tabby-scp-active.png');
 
         const restored = await evaluate(target, String.raw`(() => {
@@ -155,6 +232,7 @@ async function main() {
         assert.equal(postRestore.scpTabActive, false, 'SCP remained selected after original tab click');
     } else {
         assert.equal(state.browserVisible, true, 'Standalone SCP sidebar is hidden');
+        await verifyTransferHistory(target);
         captureScreenshot('artifacts/tabby-scp-active.png');
     }
 
