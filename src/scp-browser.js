@@ -73,9 +73,9 @@ function moveCommandText(from, to) {
     throw new ScpValidationError('Move destination must be different and outside source');
   }
   // Refuse overwrites by default. -L catches a dangling symlink at destination.
-  // The explicit message matters on the session path, which has no exit status.
+  // Session mode reads stderr; local ssh mode also needs a nonzero exit status.
   return `test ! -e ${destination} && test ! -L ${destination} && mv -- ${source} ${destination}`
-    + ' || echo "Destination already exists or the move failed" >&2';
+    + ' || { echo "Destination already exists or the move failed" >&2; exit 1; }';
 }
 
 function buildMoveCommand(input, from, to) {

@@ -549,3 +549,44 @@ test('session cancellation interrupts a pending exec request', async () => {
     peer.finish();
   }
 });
+
+test('session upload rejects SCP code 1 in the final acknowledgement without a warning callback', async t => {
+  const directory = sessionDirectory(t);
+  const source = path.join(directory, 'source.txt');
+  const payload = Buffer.from('payload');
+  fs.writeFileSync(source, payload);
+  const peer = sessionPeer({
+    exec(remote) { setImmediate(() => remote.send([0])); },
+    write(remote, data) {
+      if (remote.writes.length === 1) {
+        assert.match(data.toString(), /^C[0-7]{4} 7 source.txt\n$/);
+        remote.send([0]);
+      } else if (remote.writes.length === 2) {
+        assert.deepEqual(data, payload);
+      } else {
+        assert.equal(remote.writes.length, 3);
+        assert.deepEqual(data, Buffer.from([0]));
+        remote.send('\x01scp: source.txt: No space left on device\n');
+      }
+    },
+  });
+  await assert.rejects(
+    boundedSession(uploadSessionEntry(peer.tab, source, '/target/source.txt'), peer),
+    /No space left on device/,
+  );
+});
+
+test('session recursive download rejects SCP code 1 for an unreadable child without a warning callback', async t => {
+  const directory = sessionDirectory(t);
+  const target = path.join(directory, 'download');
+  const peer = downloadPeer([
+    'D0755 0 source\n',
+    '\x01scp: source/child.txt: Permission denied\nE\n',
+    null,
+  ]);
+  await assert.rejects(
+    boundedSession(downloadSessionEntry(peer.tab, '/source', target, { recursive: true }), peer),
+    /Permission denied/,
+  );
+  assert.equal(fs.existsSync(path.join(target, 'child.txt')), false);
+});

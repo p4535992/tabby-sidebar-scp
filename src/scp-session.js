@@ -343,15 +343,14 @@ function createProgress(options, totalBytes) {
   };
 }
 
-/** Read one SCP acknowledgement: 0 success, 1 warning, 2 fatal. */
+/** Read one SCP acknowledgement: 0 success, 1 recoverable remote error, 2 fatal. */
 async function readAck(remote, options) {
   const code = await remote.stdout.readByte();
   if (code === SCP_ACK) return;
   if (code === SCP_WARNING || code === SCP_FATAL) {
     const message = await remote.stdout.readLine();
-    if (code === SCP_FATAL) throw new ScpSessionError(message || 'The remote SCP process reported an error');
-    if (options.onWarning) options.onWarning(message);
-    return;
+    if (code === SCP_WARNING && options.onWarning) options.onWarning(message);
+    throw new ScpSessionError(message || 'The remote SCP process reported an error');
   }
   throw new ScpSessionError(`Unexpected SCP response ${code}`);
 }
@@ -470,9 +469,8 @@ async function receiveEntry(remote, targetPath, options) {
     }
     if (code === SCP_WARNING || code === SCP_FATAL) {
       const message = await remote.stdout.readLine();
-      if (code === SCP_FATAL) throw new ScpSessionError(message || 'The remote SCP process reported an error');
-      if (options.onWarning) options.onWarning(message);
-      continue;
+      if (code === SCP_WARNING && options.onWarning) options.onWarning(message);
+      throw new ScpSessionError(message || 'The remote SCP process reported an error');
     }
     const type = String.fromCharCode(code);
     const line = await remote.stdout.readLine();

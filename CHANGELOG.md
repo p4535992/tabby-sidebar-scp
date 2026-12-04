@@ -5,6 +5,8 @@ numeric semantic versions **without a `v` prefix**.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-04
+
 ### Fixed
 - Prevent the SCP sidebar DOM observer from triggering an Angular change-detection
   loop that could freeze Tabby during startup.
@@ -17,6 +19,12 @@ numeric semantic versions **without a `v` prefix**.
 - Enable recursive SCP mode for directory uploads.
 - Cancel session transfers while waiting for channel setup, data or completion,
   without disconnecting the shared SSH session.
+- Return a nonzero exit status when a remote move refuses an existing
+  destination, so both SSH transport paths report failure correctly.
+- Treat SCP error responses as failed transfers, including disk-full uploads
+  and unreadable files inside downloaded directories.
+
+See [0.1.3 release notes](docs/releases/0.1.3.md).
 
 ## [0.1.2] - 2026-11-26
 

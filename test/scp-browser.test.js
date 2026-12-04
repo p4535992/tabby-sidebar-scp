@@ -134,3 +134,47 @@ test('local child paths reject Windows device names and alternate path spellings
     assert.throws(() => localChildPath(directory, name), /invalid|name|path|reserved|Windows/i, name);
   }
 });
+
+const posixShell = process.platform === 'win32'
+  ? path.join(process.env.ProgramFiles || 'C:/Program Files', 'Git', 'bin', 'bash.exe')
+  : '/bin/sh';
+
+test('remote move propagates refusal from the real POSIX command', {
+  skip: !fs.existsSync(posixShell) && 'A local POSIX shell is unavailable',
+}, async () => {
+  const { spawn } = require('node:child_process');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'scp-move-command-'));
+  const source = path.join(directory, "source's file.txt");
+  const existing = path.join(directory, 'existing file.txt');
+  const moved = path.join(directory, 'new name.txt');
+  const remotePath = value => process.platform === 'win32'
+    ? '/' + value[0].toLowerCase() + value.slice(2).replace(/\\/g, '/') : value;
+  const localTransport = {
+    spawn(executable, args, options) {
+      assert.equal(executable, 'ssh');
+      // Execute the exact remote command locally; no SSH connection is opened.
+      return spawn(posixShell, ['-c', args.at(-1)], options);
+    },
+  };
+  try {
+    fs.writeFileSync(source, 'source bytes');
+    fs.writeFileSync(existing, 'destination bytes');
+    await assert.rejects(
+      moveRemoteEntry(host, remotePath(source), remotePath(existing), localTransport),
+      /Destination already exists/,
+    );
+    assert.equal(fs.readFileSync(source, 'utf8'), 'source bytes');
+    assert.equal(fs.readFileSync(existing, 'utf8'), 'destination bytes');
+    await moveRemoteEntry(host, remotePath(source), remotePath(moved), localTransport);
+    assert.equal(fs.existsSync(source), false);
+    assert.equal(fs.readFileSync(moved, 'utf8'), 'source bytes');
+    await assert.rejects(
+      moveRemoteEntry(host, remotePath(source), remotePath(path.join(directory, 'missing-target')), localTransport),
+      /failed|cannot stat|No such file/i,
+    );
+  } finally {
+    assert.equal(path.dirname(path.resolve(directory)), path.resolve(os.tmpdir()));
+    assert.ok(path.basename(directory).startsWith('scp-move-command-'));
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

@@ -20,12 +20,11 @@ a manual fallback.
 *Real screenshot from [GitHub Actions run #44311878384](https://github.com/p4535992/tabby-sidebar-scp/actions/runs/44311878384), using Tabby 1.0.238 and Better Sidebar 1.0.11. Cropped to the toolbar and file-list header; no UI controls were edited. The test VM has no remote SSH host selected, so this screenshot does not demonstrate a populated remote file listing.*
 
 
-> **Release 0.1.2:** the remote pane now binds to the active SSH tab and runs
-> listings, folder creation, rename/move and recursive transfers with the legacy
-> SCP protocol on that connection — no SFTP subsystem and no extra credentials.
-> A **Settings → SCP Sidebar** switch enables or disables the panel at runtime.
-> The optional Better Sidebar integration still uses DOM selectors, not an
-> official API; manual drag-and-drop and cross-platform testing remain necessary.
+> **Release 0.1.3:** fixes the startup freeze, transfer completion and cancellation,
+> recursive uploads, and download path validation on Windows. Remote move failures
+> and SCP errors now reach the UI instead of being reported as success.
+> The optional Better Sidebar integration still uses DOM selectors; see the
+> [release notes](docs/releases/0.1.3.md) for validation scope and limitations.
 
 ## SFTP-style toolbar (since 0.1.1)
 
@@ -50,7 +49,8 @@ navigation, an up-level row, name/size/date sorting, and right-click actions.
 
 **Version note:** the toolbar and remote favorites arrived in **`0.1.1`**;
 session binding, the SCP-over-session transport and the runtime settings switch
-are in **`0.1.2`**. Better Sidebar integration continues to use an optional DOM
+are in **`0.1.2`**. **`0.1.3`** adds startup, transfer and path-safety fixes.
+Better Sidebar integration continues to use an optional DOM
 compatibility adapter rather than an official API.
 
 ## Where the SCP panel appears
@@ -168,19 +168,19 @@ strict filename check rejects the request. Downloading them requires a
 check). Use this only on a trusted SSH server. The advanced dialog exposes
 the same opt-in setting.
 
-## Download and install release 0.1.2
+## Download and install release 0.1.3
 
-The current GitHub release is tagged **`0.1.2`** — **not `v0.1.2`**.
-Download the compiled `tabby-sidebar-scp-0.1.2.tgz` package from
-[GitHub Releases](https://github.com/p4535992/tabby-sidebar-scp/releases/tag/0.1.2).
-Verify it against the accompanying `SHA256SUMS.txt`.
+Version **`0.1.3`** is prepared locally; its intended GitHub tag has no `v` prefix.
+Use `release/tabby-sidebar-scp-0.1.3.tgz` from the local build, or download the
+archive from [GitHub Releases](https://github.com/p4535992/tabby-sidebar-scp/releases/tag/0.1.3)
+once it has been published. Verify it against the accompanying `SHA256SUMS.txt`.
 
 Close Tabby completely and install the local archive into its plugin directory:
 
 ```bash
 # Linux / macOS (substitute the actual downloaded path)
 npm install --prefix "$HOME/.config/tabby/plugins" \
-  "/path/to/tabby-sidebar-scp-0.1.2.tgz" --ignore-scripts
+  "/path/to/tabby-sidebar-scp-0.1.3.tgz" --ignore-scripts
 ```
 
 On Windows, use the Tabby plugins prefix `$env:APPDATA\tabby\plugins`
@@ -301,7 +301,7 @@ indexing and Tabby's list refresh can take a few minutes; restart Tabby and
 search for `sidebar-scp` or `scp`. Installing from that list uses npm's
 Arborist into the plugin directory above, then Tabby restarts.
 
-See the [changelog](CHANGELOG.md) and [0.1.2 release notes](docs/releases/0.1.2.md).
+See the [changelog](CHANGELOG.md) and [0.1.3 release notes](docs/releases/0.1.3.md).
 
 ## License
 
