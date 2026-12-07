@@ -268,19 +268,21 @@ function requireClient(tab) {
   return client;
 }
 
-/** Open an exec channel on the existing connection, like Tabby does for shells. */
-async function openExecChannel(tab, command, signal) {
+/** Subscribe before exec: a fast command can emit data or close during the request. */
+async function openExecChannel(tab, command, signal, maxBytes = 0) {
   checkCancelled({ signal });
   const client = requireClient(tab);
   const closeLateChannel = channel => { void Promise.resolve().then(() => channel.close()).catch(() => {}); };
   const opening = client.openSessionChannel().then(handle => client.activateChannel(handle));
   const channel = await abortable(opening, signal, closeLateChannel);
+  const remote = attachChannel(channel, maxBytes, signal);
   try {
     checkCancelled({ signal });
     await abortable(channel.requestExec(command), signal);
-    return channel;
+    return remote;
   } catch (error) {
-    closeLateChannel(channel);
+    remote.dispose();
+    void remote.close();
     throw error;
   }
 }
@@ -291,7 +293,7 @@ async function openExecChannel(tab, command, signal) {
  * reports its errors there and stays silent on success.
  */
 async function runRemoteCommand(tab, command) {
-  const remote = attachChannel(await openExecChannel(tab, command), MAX_OUTPUT_BYTES);
+  const remote = await openExecChannel(tab, command, undefined, MAX_OUTPUT_BYTES);
   try {
     await remote.waitForClose();
     if (remote.stdout.failure) throw remote.stdout.failure;
@@ -526,7 +528,7 @@ async function uploadSessionEntry(tab, localPath, remotePath, options = {}) {
   }
   checkCancelled(options);
   const command = `scp -t ${stats.isDirectory() ? '-r ' : ''}${quoteRemotePath(parent)}`;
-  const remote = attachChannel(await openExecChannel(tab, command, options.signal), 0, options.signal);
+  const remote = await openExecChannel(tab, command, options.signal);
   const progress = createProgress(options, stats.isFile() ? stats.size : 0);
   try {
     await readAck(remote, options);
@@ -552,7 +554,7 @@ async function downloadSessionEntry(tab, remotePath, localPath, options = {}) {
   const target = path.resolve(localPath);
   const recursive = options.recursive === true;
   const command = `scp -f ${recursive ? '-r ' : ''}${quoteRemotePath(source)}`;
-  const remote = attachChannel(await openExecChannel(tab, command, options.signal), 0, options.signal);
+  const remote = await openExecChannel(tab, command, options.signal);
   const progress = createProgress(options, 0);
   try {
     await remote.write(Buffer.from([SCP_ACK]));

@@ -20,10 +20,10 @@ a manual fallback.
 *Real screenshot from [GitHub Actions run #44311878384](https://github.com/p4535992/tabby-sidebar-scp/actions/runs/44311878384), using Tabby 1.0.238 and Better Sidebar 1.0.11. Cropped to the toolbar and file-list header; no UI controls were edited. The test VM has no remote SSH host selected, so this screenshot does not demonstrate a populated remote file listing.*
 
 
-> **Release 0.1.4:** adds the compact **Transfers** panel with direction arrows,
-> green completion checks, progress, size and elapsed time. Failed and cancelled
-> transfers remain visible; clearing history keeps the active transfer.
-> See the [release notes](docs/releases/0.1.4.md) for validation scope and limitations.
+> **Release 0.1.5:** fixes lost SSH responses that could leave the remote file
+> list empty even after `Upload completed`. The shared fix also retains early
+> errors and completion events for transfers, folder creation and rename/move.
+> See the [release notes](docs/releases/0.1.5.md) for validation scope and limitations.
 
 ## SFTP-style toolbar (since 0.1.1)
 
@@ -50,6 +50,7 @@ navigation, an up-level row, name/size/date sorting, and right-click actions.
 session binding, the SCP-over-session transport and the runtime settings switch
 are in **`0.1.2`**. **`0.1.3`** adds startup, transfer and path-safety fixes.
 **`0.1.4`** adds the Transfers panel and its progress and outcome indicators.
+**`0.1.5`** fixes early SSH response handling for remote listings and operations.
 Better Sidebar integration continues to use an optional DOM
 compatibility adapter rather than an official API.
 
@@ -179,12 +180,13 @@ the same opt-in setting.
 
 <a id="download-and-install-release-012"></a>
 <a id="download-and-install-release-013"></a>
+<a id="download-and-install-release-014"></a>
 
-## Download and install release 0.1.4
+## Download and install release 0.1.5
 
-Version **`0.1.4`** is prepared locally; its intended GitHub tag has no `v` prefix.
-Use `release/tabby-sidebar-scp-0.1.4.tgz` from the local build, or download the
-archive from [GitHub Releases](https://github.com/p4535992/tabby-sidebar-scp/releases/tag/0.1.4)
+Version **`0.1.5`** is prepared locally; its intended GitHub tag has no `v` prefix.
+Use `release/tabby-sidebar-scp-0.1.5.tgz` from the local build, or download the
+archive from [GitHub Releases](https://github.com/p4535992/tabby-sidebar-scp/releases/tag/0.1.5)
 once it has been published. Verify it against the accompanying `SHA256SUMS.txt`.
 
 Close Tabby completely and install the local archive into its plugin directory:
@@ -192,7 +194,7 @@ Close Tabby completely and install the local archive into its plugin directory:
 ```bash
 # Linux / macOS (substitute the actual downloaded path)
 npm install --prefix "$HOME/.config/tabby/plugins" \
-  "/path/to/tabby-sidebar-scp-0.1.4.tgz" --ignore-scripts
+  "/path/to/tabby-sidebar-scp-0.1.5.tgz" --ignore-scripts
 ```
 
 On Windows, use the Tabby plugins prefix `$env:APPDATA\tabby\plugins`
@@ -282,7 +284,7 @@ still points to the tested revision. Manual `workflow_dispatch` and pushes
 that change the release workflow itself can also start publication directly;
 those paths run unit tests and the build without waiting for the VM jobs.
 
-For a manual run of this release, enter **`0.1.4`** in the version input
+For a manual run of this release, enter **`0.1.5`** in the version input
 (the workflow's default is older). Release identifiers and titles are numeric
 only, without a leading `v`. The workflow packs a compiled `.tgz` and publishes
 a SHA-256 checksum. It does not publish to npm or modify Better Sidebar.
@@ -317,7 +319,7 @@ indexing and Tabby's list refresh can take a few minutes; restart Tabby and
 search for `sidebar-scp` or `scp`. Installing from that list uses npm's
 Arborist into the plugin directory above, then Tabby restarts.
 
-See the [changelog](CHANGELOG.md) and [0.1.4 release notes](docs/releases/0.1.4.md).
+See the [changelog](CHANGELOG.md) and [0.1.5 release notes](docs/releases/0.1.5.md).
 
 ## License
 

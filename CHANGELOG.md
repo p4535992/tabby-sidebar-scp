@@ -5,6 +5,21 @@ numeric semantic versions **without a `v` prefix**.
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-07
+
+### Fixed
+- Subscribe to SSH channel output before requesting command execution, so fast
+  directory listings are retained on initial load and refresh after an upload.
+  The race affects both the original 0.1.3 and 0.1.4 builds and could leave the
+  remote pane empty even after `Upload completed`.
+- Retain early SSH errors, channel closure and SCP acknowledgements, and release
+  channel subscriptions when command setup fails or is cancelled.
+- Apply the shared channel fix to remote navigation, refresh, folder creation,
+  rename/move and file/folder transfers. Downloads refresh the local destination;
+  uploads refresh the remote directory.
+
+See [0.1.5 release notes](docs/releases/0.1.5.md).
+
 ## [0.1.4] - 2026-12-04
 
 ### Added

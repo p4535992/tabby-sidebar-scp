@@ -210,6 +210,70 @@ function transferBrowserHarness(overrides = {}) {
 
 const transferFixture = { name: 'data.bin', path: '/source/data.bin', isDirectory: false, isSymbolicLink: false, size: 10 };
 
+test('successful session upload refreshes the remote directory and displays the uploaded file', async () => {
+  const requests = [];
+  const uploaded = { ...transferFixture, path: '/target/data.bin' };
+  const component = transferBrowserHarness({
+    uploadSessionEntry: async () => {},
+    listSessionDirectory: async (_tab, directory) => {
+      requests.push(directory);
+      return { directory, entries: [uploaded] };
+    },
+  });
+  // Use the real refresh method so this covers the transfer-to-listing boundary.
+  delete component.refreshRemote;
+  component.boundTab = {};
+  component.remoteDirectory = '/target';
+  try {
+    await component.copyEntryOverSession(true, transferFixture, '/source/data.bin', '/target/data.bin');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests, ['/target']);
+    assert.equal(component.displayedRemoteEntries[0].path, '/target/data.bin');
+    assert.equal(component.status, 'Upload completed');
+    assert.equal(component.remoteError, '');
+    assert.equal(component.loadingRemote, false);
+  } finally { component.ngOnDestroy(); }
+});
+
+test('post-upload listing failure remains visible without marking the successful upload as failed', async () => {
+  const component = transferBrowserHarness({
+    uploadSessionEntry: async () => {},
+    listSessionDirectory: async () => { throw new Error('find: Permission denied'); },
+  });
+  delete component.refreshRemote;
+  component.boundTab = {};
+  try {
+    await component.copyEntryOverSession(true, transferFixture, '/source/data.bin', '/target/data.bin');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(component.remoteError, /Permission denied/);
+    assert.equal(component.status, 'Upload completed');
+    assert.equal(component.transfers[0].state, 'completed');
+    assert.equal(component.loadingRemote, false);
+  } finally { component.ngOnDestroy(); }
+});
+
+test('successful session download refreshes the local destination directory', async () => {
+  const component = transferBrowserHarness({ downloadSessionEntry: async () => {} });
+  const requests = [];
+  const refreshLocal = Object.getPrototypeOf(component).refreshLocal.bind(component);
+  component.localDirectory = __dirname;
+  component.refreshLocal = () => {
+    const request = refreshLocal();
+    requests.push(request);
+    return request;
+  };
+  try {
+    await component.copyEntryOverSession(false, transferFixture, '/remote/data.bin', path.join(__dirname, 'data.bin'));
+    await Promise.all(requests);
+    assert.equal(requests.length, 1);
+    assert.ok(component.displayedLocalEntries.some(entry => entry.name === 'scp-browser.test.js'));
+    assert.equal(component.status, 'Download completed');
+    assert.equal(component.transfers[0].state, 'completed');
+    assert.equal(component.localError, '');
+    assert.equal(component.loadingLocal, false);
+  } finally { component.ngOnDestroy(); }
+});
+
 test('transfer history waits for final success and retains late failures', async () => {
   let complete;
   let progress;

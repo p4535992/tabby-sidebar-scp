@@ -190,7 +190,7 @@ test('session upload sends EOF after the final ACK and completes', async () => {
     closed$: observable('closed'),
     async requestExec(command) {
       assert.equal(command, "scp -t '/remote path'");
-      setImmediate(ack);
+      ack();
     },
     async write(data) {
       const chunk = Buffer.from(data);
@@ -264,7 +264,9 @@ function sessionPeer(handlers = {}) {
   const peer = {
     commands: [], writes: [], closeCalls: 0,
     send(data) { events.emit('data', Buffer.from(data)); },
+    stderr(data) { events.emit('stderr', [1, Buffer.from(data)]); },
     finish() { events.emit('eof'); events.emit('closed'); },
+    get subscriptionCount() { return events.eventNames().reduce((count, event) => count + events.listenerCount(event), 0); },
   };
   const channel = {
     data$: observable('data'), extendedData$: observable('stderr'),
@@ -336,12 +338,111 @@ function downloadPeer(frames) {
   });
 }
 
+for (const immediateClose of [false, true]) {
+  test('session listing retains early output with ' + (immediateClose ? 'immediate' : 'delayed') + ' close', async () => {
+    const { listSessionDirectory } = require('../src/scp-session');
+    const peer = sessionPeer({
+      exec(remote) {
+        remote.send('d\tetc\t4096\t1700000000\t755\0f\tuploaded.txt\t4\t1700000000\t644\0');
+        if (immediateClose) remote.finish();
+        else setImmediate(() => remote.finish());
+      },
+    });
+    await boundedSession(listSessionDirectory(peer.tab, '/').then(listing => {
+      assert.deepEqual(listing.entries.map(entry => entry.path), ['/etc', '/uploaded.txt']);
+    }), peer);
+    assert.equal(peer.subscriptionCount, 0);
+    assert.equal(peer.closeCalls, 1);
+  });
+}
+
+test('session listing completes when an empty directory closes during exec', async () => {
+  const { listSessionDirectory } = require('../src/scp-session');
+  const peer = sessionPeer({ exec(remote) { remote.finish(); } });
+  await boundedSession(listSessionDirectory(peer.tab, '/empty').then(listing => {
+    assert.deepEqual(listing.entries, []);
+  }), peer);
+  assert.equal(peer.subscriptionCount, 0);
+});
+
+test('session listing reports stderr received during exec instead of an empty directory', async () => {
+  const { listSessionDirectory } = require('../src/scp-session');
+  const peer = sessionPeer({
+    exec(remote) {
+      remote.stderr('find: /restricted: Permission denied');
+      remote.finish();
+    },
+  });
+  await assert.rejects(boundedSession(listSessionDirectory(peer.tab, '/restricted'), peer), /Permission denied/);
+  assert.equal(peer.subscriptionCount, 0);
+});
+
+test('session listing enforces its output limit on data received during exec', async () => {
+  const { listSessionDirectory } = require('../src/scp-session');
+  const peer = sessionPeer({
+    exec(remote) {
+      remote.send(Buffer.alloc(2 * 1024 * 1024 + 1));
+      remote.finish();
+    },
+  });
+  await assert.rejects(boundedSession(listSessionDirectory(peer.tab, '/large'), peer), /too large/);
+  assert.equal(peer.subscriptionCount, 0);
+  assert.equal(peer.closeCalls, 1);
+});
+
+test('session exec rejection removes subscriptions and closes only its channel', async () => {
+  const { listSessionDirectory } = require('../src/scp-session');
+  const peer = sessionPeer({ exec() { throw new Error('Exec rejected'); } });
+  await assert.rejects(boundedSession(listSessionDirectory(peer.tab, '/'), peer), /Exec rejected/);
+  assert.equal(peer.subscriptionCount, 0);
+  assert.equal(peer.closeCalls, 1);
+});
+
+for (const [operation, args] of [
+  ['createSessionDirectory', ['/new-folder']],
+  ['moveSessionEntry', ['/source', '/destination']],
+]) {
+  for (const denied of [false, true]) {
+    test(operation + ' retains immediate ' + (denied ? 'errors' : 'completion'), async () => {
+      const peer = sessionPeer({
+        exec(remote) {
+          if (denied) remote.stderr('Permission denied');
+          remote.finish();
+        },
+      });
+      const pending = boundedSession(require('../src/scp-session')[operation](peer.tab, ...args), peer);
+      if (denied) await assert.rejects(pending, /Permission denied/);
+      else await pending;
+      assert.equal(peer.subscriptionCount, 0);
+      assert.equal(peer.closeCalls, 1);
+    });
+  }
+}
+
 test('session download completes on EOF after the final file acknowledgement', async t => {
   const directory = sessionDirectory(t);
   const target = path.join(directory, 'download.txt');
   const peer = downloadPeer(['C0644 7 source.txt\n', 'payload\0', null]);
   await boundedSession(downloadSessionEntry(peer.tab, '/source.txt', target), peer);
   assert.equal(fs.readFileSync(target, 'utf8'), 'payload');
+});
+
+test('session download fails promptly when the server closes during exec', async t => {
+  const directory = sessionDirectory(t);
+  const target = path.join(directory, 'missing.txt');
+  const peer = sessionPeer({
+    exec(remote) {
+      remote.stderr('scp: /missing.txt: No such file or directory');
+      remote.finish();
+    },
+  });
+  await assert.rejects(
+    boundedSession(downloadSessionEntry(peer.tab, '/missing.txt', target), peer),
+    /SSH channel closed before the operation completed/,
+  );
+  assert.equal(fs.existsSync(target), false);
+  assert.equal(peer.subscriptionCount, 0);
+  assert.equal(peer.closeCalls, 1);
 });
 
 test('session recursive download completes after the directory end and EOF', async t => {
@@ -542,6 +643,7 @@ test('session cancellation interrupts a pending exec request', async () => {
       }),
     ]), /cancel|abort/i);
     assert.equal(peer.closeCalls, 1);
+    assert.equal(peer.subscriptionCount, 0);
   } finally {
     clearTimeout(timer);
     finishExec?.();
